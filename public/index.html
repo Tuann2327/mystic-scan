@@ -164,6 +164,27 @@
     color: var(--text); width: min(92vw, 360px); padding: 20px;
   }
   dialog::backdrop { background: rgba(0,0,0,.6); }
+
+  /* "Tap to open in Shopify" — shown when auto-open can't reach the app by itself */
+  .open-prompt {
+    position: fixed; inset: 0; z-index: 20; background: rgba(0,0,0,.7);
+    display: flex; flex-direction: column; justify-content: center; gap: 12px;
+    padding: calc(env(safe-area-inset-top) + 24px) 16px calc(env(safe-area-inset-bottom) + 24px);
+    animation: fade .15s ease-out;
+  }
+  .open-prompt-btn {
+    flex: 1 1 auto; max-height: 420px; border: 0; border-radius: 24px; cursor: pointer;
+    background: var(--shopify); color: #fff; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 12px; padding: 24px; text-align: center;
+  }
+  .open-prompt-btn svg { width: 56px; height: 56px; }
+  .open-prompt-btn span { font-size: 26px; font-weight: 800; line-height: 1.2; }
+  .open-prompt-btn small { font-size: 15px; opacity: .85; }
+  .open-prompt-btn:active { transform: scale(.985); }
+  .open-prompt-cancel {
+    flex: none; min-height: 52px; border-radius: 14px; border: 1px solid var(--border);
+    background: var(--surface-2); color: var(--text); font-weight: 700; font-size: 17px; cursor: pointer;
+  }
   dialog h2 { margin: 0 0 6px; font-size: 20px; }
   dialog p { margin: 0 0 14px; color: var(--muted); }
   dialog input {
@@ -212,6 +233,15 @@
       <div class="grabber"></div>
       <div id="result" class="sheet-content" aria-live="polite"></div>
     </div>
+  </div>
+
+  <div id="openPrompt" class="open-prompt" hidden>
+    <button id="openPromptBtn" class="open-prompt-btn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><path d="M3 6h18M16 10a4 4 0 0 1-8 0"/></svg>
+      <span>Open <b id="openPromptOrder"></b> in Shopify</span>
+      <small>Tap anywhere here to open the app</small>
+    </button>
+    <button id="openPromptCancel" class="open-prompt-cancel">Not now</button>
   </div>
 
   <dialog id="pinDialog">
@@ -268,7 +298,14 @@ async function getDetector() {
 
 // ---------- camera (always on while the page is visible) ----------
 async function startCamera() {
-  if (state.stream) return;
+  // Reuse the stream we already have. Asking getUserMedia again is what makes
+  // phones (especially iPhones) show the camera permission prompt again.
+  if (state.track?.readyState === 'live') {
+    if (video.srcObject !== state.stream) video.srcObject = state.stream;
+    video.play().catch(() => {});
+    return;
+  }
+  if (state.stream) stopCamera(); // the old track ended (OS took the camera) — get a new one
   if (!navigator.mediaDevices?.getUserMedia) {
     camStatus.textContent = 'Camera needs HTTPS. Open this page via an https:// link.';
     return;
@@ -307,8 +344,10 @@ function stopCamera() {
   video.srcObject = null;
 }
 
+// Keep the camera stream while the app is in the background (e.g. while Shopify is open):
+// stopping it and asking again on return re-triggers the permission prompt.
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { disarm(); stopCamera(); } else startCamera();
+  if (document.hidden) disarm(); else startCamera();
 });
 window.addEventListener('pageshow', () => startCamera());
 
@@ -425,7 +464,7 @@ async function lookup(parsed) {
     if (!res.ok) { showError(data.error || `Lookup failed (${res.status})`, parsed); return; }
     state.lastOrder = data.order;
     renderOrder(data.order, parsed);
-    if (autoOpen.checked) openShopify(data.order);
+    if (autoOpen.checked) autoOpenShopify(data.order);
   } catch (err) {
     showError(`Network error: ${err.message}`, parsed);
   }
@@ -519,6 +558,7 @@ result.addEventListener('click', async (e) => {
 // Android: intent URL targets the Shopify app package directly (falls back to the web admin).
 // iOS: admin.shopify.com is a universal link the Shopify app claims.
 function openShopify(order) {
+  hideOpenPrompt();
   const url = order.adminUrl;
   if (/Android/i.test(navigator.userAgent)) {
     window.location.href = `intent://${url.replace(/^https:\/\//, '')}#Intent;scheme=https;package=com.shopify.mobile;` +
@@ -529,6 +569,33 @@ function openShopify(order) {
   // Auto-continue: dismiss the popup so the scanner is idle and ready when staff come back.
   setTimeout(() => { state.lastOrder = null; closeSheet(); }, 400);
 }
+
+// Auto-open after a scan. Phones only hand a link to the Shopify app when it comes
+// from a recent tap; if the scan took longer than that window, opening now would land
+// on the Shopify website. In that case ask for one tap instead, which always opens the app.
+let lastTapAt = 0;
+document.addEventListener('pointerdown', () => { lastTapAt = Date.now(); }, true);
+
+function tapStillCounts() {
+  if (navigator.userActivation) return navigator.userActivation.isActive;
+  return Date.now() - lastTapAt < 1000; // older browsers: be conservative
+}
+
+function autoOpenShopify(order) {
+  if (tapStillCounts()) openShopify(order);
+  else showOpenPrompt(order);
+}
+
+const openPrompt = $('#openPrompt');
+function showOpenPrompt(order) {
+  $('#openPromptOrder').textContent = order.name;
+  openPrompt.hidden = false;
+  $('#openPromptBtn').focus({ preventScroll: true });
+}
+function hideOpenPrompt() { openPrompt.hidden = true; }
+
+$('#openPromptBtn').addEventListener('click', () => { if (state.lastOrder) openShopify(state.lastOrder); });
+$('#openPromptCancel').addEventListener('click', hideOpenPrompt);
 
 // ---------- helpers ----------
 function esc(s) {
